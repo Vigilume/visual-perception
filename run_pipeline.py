@@ -1,4 +1,4 @@
-"""Run all-class YOLO26s detection and top-down RTMPose-S as JSONL."""
+"""Run all-class YOLO26s detection, top-down RTMPose-S, and optional OSNet Re-ID as JSONL."""
 
 import argparse
 import json
@@ -10,6 +10,8 @@ import cv2
 
 from src.detection.detection import detect_batch, load_detector
 from src.pose.rtmpose_s import RtmposeSEstimator
+from src.reid.osnet_onnx import OSNetExtractor
+from src.reid.tracklet_bank import TrackletBank, rewrite_jsonl_track_ids
 from src.tracking.tracking import ByteTrack
 
 
@@ -163,7 +165,7 @@ def write_jsonl_record(stream: Any, record: dict[str, Any]) -> None:
 
 
 def run(args: argparse.Namespace) -> dict[str, Any]:
-    """Run detection and pose on matching frames and save per-frame JSONL."""
+    """Run detection, pose, and optional OSNet Re-ID on matching frames and save per-frame JSONL."""
     source = Path(args.input).expanduser().resolve()
     if not source.is_file():
         raise FileNotFoundError(f"Input file does not exist: {source}")
@@ -190,6 +192,14 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     object_tracker = ByteTrack(unified_tracker_config) if is_video else None
     person_tracker = object_tracker
     pose_estimator = RtmposeSEstimator(pose_weights, device=args.device)
+
+    reid_extractor = OSNetExtractor(args.reid_weights, device=args.device) if args.enable_reid else None
+    tracklet_bank = (
+        TrackletBank(camera_id=args.camera_id, embedding_dim=reid_extractor.embedding_dim)
+        if (reid_extractor is not None and is_video)
+        else None
+    )
+
     model_info = build_model_info(args, detector_weights, pose_weights)
     timestamp_source = (
         "image_capture_epoch_argument"
@@ -205,12 +215,16 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
 
     output_path = output_dir / f"{source.stem}_predictions.jsonl"
     temporary_path = output_path.with_suffix(output_path.suffix + ".tmp")
+    rewritten_path = output_path.with_suffix(output_path.suffix + ".reid.tmp")
     frame_count = 0
     skipped_count = 0
     detector_seconds = 0.0
     pose_seconds = 0.0
+    reid_seconds = 0.0
     started = time.perf_counter()
     completed = False
+    merged_id_count = 0
+
     try:
         with temporary_path.open("w", encoding="utf-8", newline="\n") as stream:
             for batch in iter_frame_batches(
@@ -247,9 +261,16 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                 pose_outputs = pose_estimator.predict_batch(frames_list, people_by_frame)
                 pose_seconds += time.perf_counter() - stage_started
 
-                for frame_id, frame, timestamp, gap, fps, detections, people, pose_output in zip(
+                if reid_extractor is not None:
+                    stage_started = time.perf_counter()
+                    reid_outputs = reid_extractor.extract_batch(frames_list, people_by_frame)
+                    reid_seconds += time.perf_counter() - stage_started
+                else:
+                    reid_outputs = [[] for _ in frames_list]
+
+                for frame_id, frame, timestamp, gap, fps, detections, people, pose_output, reid_output in zip(
                     frame_ids, frames, timestamps, gaps, frame_rates,
-                    detections_by_frame, people_by_frame, pose_outputs
+                    detections_by_frame, people_by_frame, pose_outputs, reid_outputs
                 ):
                     height, width = frame.shape[:2]
                     frame_size = [int(width), int(height)]
@@ -284,6 +305,10 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                         }
                         for pose in pose_output
                     ]
+
+                    if tracklet_bank is not None:
+                        tracklet_bank.update(people, poses, reid_output, timestamp)
+
                     record = make_frame_record(
                         frame_id=frame_id,
                         camera_id=args.camera_id,
@@ -300,16 +325,28 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                     write_jsonl_record(stream, record)
                     frame_count += 1
                 stream.flush()
+
+        # Pass 2: Link fragmented tracklets and rewrite JSONL with unified IDs
+        if tracklet_bank is not None:
+            id_map = tracklet_bank.build_global_id_map(similarity_threshold=args.reid_threshold)
+            merged_id_count = sum(1 for raw_id, cid in id_map.items() if raw_id != cid)
+            rewrite_jsonl_track_ids(temporary_path, rewritten_path, id_map)
+            rewritten_path.replace(temporary_path)
+            tracklet_bank.save_npz(output_dir / f"{source.stem}_tracklets.npz", id_map=id_map)
+
         completed = True
     finally:
         if completed:
             temporary_path.replace(output_path)
-        elif temporary_path.exists():
-            temporary_path.unlink()
+        else:
+            if temporary_path.exists():
+                temporary_path.unlink()
+            if rewritten_path.exists():
+                rewritten_path.unlink()
 
     elapsed = time.perf_counter() - started
-    inference_seconds = detector_seconds + pose_seconds
-    summary = {
+    inference_seconds = detector_seconds + pose_seconds + reid_seconds
+    summary: dict[str, Any] = {
         "processed_frames": frame_count,
         "skipped_frames": skipped_count,
         "inference_fps": frame_count / inference_seconds if inference_seconds else 0.0,
@@ -317,6 +354,9 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         "wall_seconds": elapsed,
         "output_jsonl": str(output_path),
     }
+    if tracklet_bank is not None:
+        summary["reid_merged_tracklets"] = merged_id_count
+        summary["output_tracklets"] = str(output_dir / f"{source.stem}_tracklets.npz")
     print(json.dumps(summary, indent=2))
     return summary
 
@@ -333,6 +373,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--detector-weights", default=str(project_dir / "models/detection/yolo26s.pt"))
     parser.add_argument("--pose-weights", default=str(project_dir / "models/pose/rtmpose-s_simcc-body7_pt-body7_420e-256x192-acd4a1ef_20230504/end2end.onnx"))
+    parser.add_argument("--reid-weights", default=str(project_dir / "models/reid/osnet_ain_x1_0_msmt17.onnx"))
+    parser.add_argument("--enable-reid", action="store_true", help="Enable OSNet Re-ID and 2-pass ID linking")
+    parser.add_argument("--reid-threshold", type=float, default=0.65, help="Cosine similarity threshold for merging tracklets")
     parser.add_argument("--output", default=str(project_dir / "results"))
     parser.add_argument("--imgsz", type=int, default=640)
     parser.add_argument("--det-conf", type=float, default=0.1)
@@ -364,7 +407,7 @@ def main() -> None:
         parser.error("--max-detections must be at least 1")
     if args.capture_start_epoch < 0:
         parser.error("--capture-start-epoch must be non-negative")
-    for name in ("det_conf", "nms_iou"):
+    for name in ("det_conf", "nms_iou", "reid_threshold"):
         value = getattr(args, name)
         if not 0.0 <= value <= 1.0:
             parser.error(f"--{name.replace('_', '-')} must be between 0 and 1")
