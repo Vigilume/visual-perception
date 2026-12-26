@@ -1,6 +1,16 @@
+# Core pipeline dependencies (YOLO26s + ByteTrack + RTMPose-S + OSNet-AIN Re-ID)
+# Note: Install PyTorch matching your CUDA version first (https://pytorch.org/get-started/locally/)
+
 ultralytics
 opencv-python-headless
 numpy
 PyYAML
 jsonschema
+
+# ONNX Runtime (CPU default for RTMPose-S and OSNet-AIN).
+# For NVIDIA GPU acceleration without TensorRT, replace `onnxruntime` with `onnxruntime-gpu`.
 onnxruntime
+
+# Optional NVIDIA TensorRT acceleration (install the wheel matching `torch.version.cuda`):
+# tensorrt-cu12   # for CUDA 12.x PyTorch
+# tensorrt-cu13   # for CUDA 13.x PyTorch
