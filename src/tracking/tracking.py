@@ -83,7 +83,7 @@ class ByteTrack:
 
 
 class OnlineReIDGallery:
-    """Confirm new ByteTrack IDs with multiple clean OSNet embeddings before matching."""
+    """Confirm new ByteTrack IDs with multiple clean OSNet embeddings and map to min raw_id."""
 
     def __init__(
         self,
@@ -103,11 +103,10 @@ class OnlineReIDGallery:
         self.min_height_px = float(min_height_px)
         self.prototype_merge_sim = float(prototype_merge_sim)
 
-        self.gallery: dict[int, list[np.ndarray]] = {}   # global_id -> diverse L2-norm embeddings
-        self.raw_to_global: dict[int, int] = {}          # ByteTrack raw_id -> global_id
+        self.gallery: dict[int, list[np.ndarray]] = {}   # min raw_id -> diverse L2-norm embeddings
+        self.raw_to_global: dict[int, int] = {}          # ByteTrack raw_id -> min raw_id
         self._pending_embs: dict[int, list[np.ndarray]] = {}
         self._last_refresh_frame: dict[int, int] = {}
-        self.next_global_id = 1
 
     @staticmethod
     def _normalize(emb: Any) -> np.ndarray:
@@ -157,7 +156,7 @@ class OnlineReIDGallery:
         tracks: list[dict[str, Any]],
         frame_id: int | None = None,
     ) -> list[dict[str, Any]]:
-        """Map ByteTrack raw_ids to stable global_ids for the current frame."""
+        """Map ByteTrack raw_ids to the minimum matching raw_id for each person."""
         active_gids = {
             self.raw_to_global[t["raw_id"]]
             for t in tracks
@@ -202,11 +201,16 @@ class OnlineReIDGallery:
                     best_sim, best_gid = sim, gid
 
             if best_gid is not None and best_sim >= self.sim_threshold:
-                gid = best_gid
+                gid = min(int(raw_id), best_gid)
+                if gid != best_gid:
+                    self.gallery[gid] = self.gallery.pop(best_gid)
+                    for r_id, mapped in list(self.raw_to_global.items()):
+                        if mapped == best_gid:
+                            self.raw_to_global[r_id] = gid
+                    active_gids.discard(best_gid)
                 self._add_prototype(gid, mean_emb)
             else:
-                gid = self.next_global_id
-                self.next_global_id += 1
+                gid = int(raw_id)
                 self.gallery[gid] = [mean_emb]
 
             self.raw_to_global[raw_id] = gid
